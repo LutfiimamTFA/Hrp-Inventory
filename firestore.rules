@@ -1,0 +1,128 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // --- HRP collections: read-only from this app, never write ---
+    // "users" (doc id = uid) is HRP's canonical account collection: isActive + role live here.
+    match /users/{uid} {
+      allow read: if isSignedIn() && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    match /employee_profiles/{profileId} {
+      allow read: if isSignedIn() &&
+        (
+          profileId == request.auth.uid ||
+          resource.data.uid == request.auth.uid ||
+          resource.data.userId == request.auth.uid ||
+          resource.data.authUid == request.auth.uid ||
+          resource.data.email == request.auth.token.email ||
+          isSuperAdmin()
+        );
+      allow write: if false;
+    }
+
+    function accountData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function employeeProfileData() {
+      return get(/databases/$(database)/documents/employee_profiles/$(request.auth.uid)).data;
+    }
+
+    // Any active, non-candidate account counts as an employee allowed into the portal.
+    function isLegacyActiveEmployee() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        accountData().isActive == true &&
+        accountData().role != "kandidat";
+    }
+
+    function hasEmployeeProfile() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/employee_profiles/$(request.auth.uid));
+    }
+
+    function isActiveEmployee() {
+      return hasEmployeeProfile() || isLegacyActiveEmployee();
+    }
+
+    function employeeRole() {
+      return hasEmployeeProfile() ? employeeProfileData().role : accountData().role;
+    }
+
+    function isSuperAdmin() {
+      return isActiveEmployee() &&
+        employeeRole() in [
+          "super-admin",
+          "super_admin",
+          "superadmin",
+          "Super Admin",
+          "hrd",
+          "admin_inventory"
+        ];
+    }
+
+    function isBorrowItemUpdate() {
+      return resource.data.status == "available" &&
+        request.resource.data.status == "borrowed" &&
+        request.resource.data.currentBorrowerUid == request.auth.uid;
+    }
+
+    function isReturnItemUpdate() {
+      return resource.data.status == "borrowed" &&
+        resource.data.currentBorrowerUid == request.auth.uid &&
+        request.resource.data.status == "available" &&
+        request.resource.data.currentBorrowerUid == null;
+    }
+
+    function isEmployeeItemUpdate() {
+      return isActiveEmployee() &&
+        request.resource.data.diff(resource.data).changedKeys().hasOnly([
+          "status",
+          "currentBorrowingId",
+          "currentBorrowerUid",
+          "currentBorrowerName",
+          "updatedAt"
+        ]) &&
+        (isBorrowItemUpdate() || isReturnItemUpdate());
+    }
+
+    // --- Inventory Portal collections ---
+    match /inventory_items/{itemId} {
+      allow read: if isActiveEmployee();
+      allow create, delete: if isSuperAdmin();
+      allow update: if isSuperAdmin() || isEmployeeItemUpdate();
+    }
+
+    match /inventory_borrowings/{borrowingId} {
+      allow read: if isSuperAdmin() ||
+        (isActiveEmployee() && resource.data.borrowedByUid == request.auth.uid);
+      allow create: if isActiveEmployee() && request.resource.data.borrowedByUid == request.auth.uid;
+      allow update: if isSuperAdmin() ||
+        (
+          isActiveEmployee() &&
+          resource.data.borrowedByUid == request.auth.uid &&
+          request.resource.data.borrowedByUid == request.auth.uid &&
+          request.resource.data.diff(resource.data).changedKeys().hasOnly([
+            "status",
+            "returnedAt",
+            "returnCondition",
+            "returnNotes"
+          ])
+        );
+      allow delete: if isSuperAdmin();
+    }
+
+    match /inventory_logs/{logId} {
+      allow read: if isSuperAdmin();
+      allow create: if isActiveEmployee() && request.resource.data.userUid == request.auth.uid;
+      allow update, delete: if isSuperAdmin();
+    }
+  }
+}
